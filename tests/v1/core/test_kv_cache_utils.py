@@ -518,6 +518,63 @@ def test_hisparse_packs_hot_layers_into_aligned_pool_block(
         assert _pool_bytes_per_block(config, groups) == expected_pool_bytes
 
 
+@pytest.mark.parametrize(
+    ("last_dtype", "last_state_bytes", "base_alignment", "last_alignment"),
+    [
+        # Mixed page size: 3 FP8 layers (41_984 B) followed by 1 BF16 layer (73_728 B).
+        (torch.bfloat16, None, MultipleOf(64), MultipleOf(64)),
+        # Same page size, different stride alignment: MultipleOf(16) vs MultipleOf(64).
+        (torch.uint8, 656, MultipleOf(16), MultipleOf(64)),
+    ],
+    ids=["page_size", "alignment"],
+)
+def test_hisparse_splits_hot_groups_on_page_size_or_alignment_change(
+    last_dtype, last_state_bytes, base_alignment, last_alignment
+):
+    """Repacking into an aligned pool block starts a new device and hot group
+    when the next index group has a different page size or stride alignment."""
+    block_size = 64
+    specs: dict[str, KVCacheSpec] = {}
+    for layer in range(4):
+        is_last = layer == 3
+        specs[f"model.layers.{layer}.self_attn"] = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=576,
+            state_content_bytes=last_state_bytes if is_last else 656,
+            dtype=last_dtype if is_last else torch.uint8,
+            block_stride_alignment=last_alignment if is_last else base_alignment,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+        )
+        specs[f"model.layers.{layer}.indexer"] = MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            block_stride_alignment=block_size * 128,
+            cache_role=SparseCacheRole.INDEXER,
+        )
+
+    config = create_test_vllm_config(
+        model_config_kwargs={
+            "max_model_len": 8192,
+            "hf_overrides": {"max_position_embeddings": 8192, "index_topk": 128},
+        }
+    )
+    config.attention_config.hisparse_config = HiSparseConfig(device_buffer_size=512)
+    config.cache_config.kv_cache_layout = "BLHNC"
+
+    groups = get_hisparse_kv_cache_groups(
+        config, {name: full_layer(spec) for name, spec in specs.items()}
+    )
+    assert groups is not None
+    hot_groups = [g for g in groups if g.manager_cls is HiSparseHotManager]
+    device_groups = [g for g in groups if g.manager_cls is HiSparseDeviceManager]
+    assert [len(g.layer_names) for g in hot_groups] == [3, 1]
+    assert [len(g.layer_names) for g in device_groups] == [3, 1]
+
+
 def test_hisparse_rejects_deepseek_v4():
     full_specs = {
         "model.layers.0.attn": MLAAttentionSpec(

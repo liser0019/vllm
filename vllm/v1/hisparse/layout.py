@@ -318,7 +318,11 @@ def _fill_hisparse_groups(
     current_page = 0
     for unit in hot_units:
         unit_page = sum(spec.page_size_bytes for _, spec in unit)
-        if current and current_page + unit_page > hot_group_page_limit:
+        if current and (
+            current_page + unit_page > hot_group_page_limit
+            or current[0][1].page_size_bytes != unit[0][1].page_size_bytes
+            or current[0][1].block_stride_alignment != unit[0][1].block_stride_alignment
+        ):
             append_hot_group(current)
             current = []
             current_page = 0
